@@ -1,0 +1,55 @@
+# finish-merge: approved or checked work doesn't wait for someone to press "Merge" (owner, 2026-12-08).
+# For pull requests made by the bot or by Codex (opened under the owner's account, answering a brief),
+# it switches on GitHub's auto-merge, or merges straight away when the pull request is already ready.
+# It can't skip anything: GitHub's rules for this repository still require the owner's approval and
+# every required check (and the checker's PASS) before a merge goes through. It never touches the
+# owner's own pull requests or old copies marked "Don't approve: replaced by".
+name: finish-merge
+on:
+  pull_request_review: { types: [submitted] }
+  pull_request: { types: [opened, reopened, synchronize, ready_for_review] }
+  schedule: [{ cron: '41 9 * * *' }]   # one daily sweep, about 5 am Toronto
+  workflow_dispatch:
+permissions: { contents: write, pull-requests: write, issues: read, actions: write }
+concurrency: { group: 'finish-merge-${{ github.event.pull_request.number || github.run_id }}', cancel-in-progress: false }
+jobs:
+  finish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          OWNER_LOGIN: yzenkie-spec
+          AFTER_MERGE_WORKFLOW: ''
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prs = context.payload.pull_request
+              ? [(await github.rest.pulls.get({ owner, repo, pull_number: context.payload.pull_request.number })).data]
+              : await Promise.all((await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 }))
+                  .map(async (p) => (await github.rest.pulls.get({ owner, repo, pull_number: p.number })).data));
+            let merged = 0;
+            for (const pr of prs) {
+              const who = (pr.user?.login ?? '').toLowerCase();
+              const tag = `#${pr.number}`;
+              if (pr.state !== 'open' || pr.draft || pr.auto_merge) { core.info(`${tag}: nothing to do (closed, draft or auto-merge already on)`); continue; }
+              const codex = who === process.env.OWNER_LOGIN.toLowerCase() && /\b(?:closes|fixes|resolves)\s+#\d+/i.test(pr.body ?? '') && !/^claude\//.test(pr.head.ref);
+              if (!who.endsWith('[bot]') && !codex) { core.info(`${tag}: the owner's own pull request: left alone`); continue; }
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr.number, per_page: 100 });
+              if (comments.some((c) => /don.t approve:\s*replaced by #\d+/i.test(c.body ?? ''))) { core.info(`${tag}: old copy: left alone`); continue; }
+              try {
+                await github.graphql('mutation($id: ID!) { enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: SQUASH }) { clientMutationId } }', { id: pr.node_id });
+                core.info(`${tag}: auto-merge switched on (it merges when the rules are met)`);
+              } catch (e) {
+                if (pr.mergeable_state !== 'clean') { core.info(`${tag}: not ready yet (${pr.mergeable_state}): ${e.message}`); continue; }
+                try {
+                  await github.rest.pulls.merge({ owner, repo, pull_number: pr.number, merge_method: 'squash', sha: pr.head.sha });
+                  merged++; core.info(`${tag}: merged (approved/checked and ready)`);
+                } catch (e2) { core.info(`${tag}: GitHub's rules don't allow merging yet: ${e2.message}`); }
+              }
+            }
+            // A merge made by this job doesn't start other jobs by itself; start the one this repository needs.
+            if (merged && process.env.AFTER_MERGE_WORKFLOW) {
+              await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: process.env.AFTER_MERGE_WORKFLOW, ref: 'main' });
+              core.info(`started ${process.env.AFTER_MERGE_WORKFLOW}`);
+            }
