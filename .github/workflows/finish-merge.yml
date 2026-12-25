@@ -1,9 +1,11 @@
 # finish-merge: approved or checked work doesn't wait for someone to press "Merge" (owner, 2026-12-08).
 # For pull requests made by the bot or by Codex (opened under the owner's account, answering a brief),
 # it switches on GitHub's auto-merge, or merges straight away when the pull request is already ready.
-# It can't skip anything: GitHub's rules for this repository still require the owner's approval and
-# every required check (and the checker's PASS) before a merge goes through. It never touches the
-# owner's own pull requests or old copies marked "Don't approve: replaced by".
+# Bot pull requests still need the owner's approval and every required check before they merge.
+# GitHub never asks the owner to approve a Codex one, because it opens under the owner's own account.
+# So this job leaves a Codex pull request for the owner, unless every file it changes has no owner in
+# CODEOWNERS (HQ #297). It never touches the owner's own pull requests or old copies marked
+# "Don't approve: replaced by".
 name: finish-merge
 on:
   pull_request_review: { types: [submitted] }
@@ -28,13 +30,36 @@ jobs:
               ? [(await github.rest.pulls.get({ owner, repo, pull_number: context.payload.pull_request.number })).data]
               : await Promise.all((await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 }))
                   .map(async (p) => (await github.rest.pulls.get({ owner, repo, pull_number: p.number })).data));
+            // True when CODEOWNERS on the base branch (never the pull request's own copy) gives any changed file an owner.
+            const needsOwner = async (pr) => {
+              const rules = await github.rest.repos.getContent({ owner, repo, path: '.github/CODEOWNERS', ref: pr.base.ref, mediaType: { format: 'raw' } })
+                .then(({ data }) => data, (e) => { if (e.status === 404) return '* @owner'; throw e; });
+              const parsed = rules.split('\n').map((line) => line.replace(/#.*/, '').trim()).filter(Boolean).map((line) => {
+                const [pattern, ...owners] = line.split(/\s+/);
+                const body = pattern.replace(/^\//, '').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*');
+                return { owned: owners.length > 0, re: new RegExp(`^${pattern.startsWith('/') ? '' : '(?:.*/)?'}${body}${pattern.endsWith('/') ? '' : '(?:/|$)'}`) };
+              });
+              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 });
+              // The last matching line decides, as on GitHub. A renamed file counts under both names.
+              return files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean)
+                .some((name) => parsed.findLast(({ re }) => re.test(name))?.owned);
+            };
             let merged = 0;
             for (const pr of prs) {
               const who = (pr.user?.login ?? '').toLowerCase();
               const tag = `#${pr.number}`;
-              if (pr.state !== 'open' || pr.draft || pr.auto_merge) { core.info(`${tag}: nothing to do (closed, draft or auto-merge already on)`); continue; }
+              if (pr.state !== 'open' || pr.draft) { core.info(`${tag}: nothing to do (closed or draft)`); continue; }
               const codex = who === process.env.OWNER_LOGIN.toLowerCase() && /\b(?:closes|fixes|resolves)\s+#\d+/i.test(pr.body ?? '') && !/^claude\//.test(pr.head.ref);
               if (!who.endsWith('[bot]') && !codex) { core.info(`${tag}: the owner's own pull request: left alone`); continue; }
+              if (codex && await needsOwner(pr)) {
+                // Switched on earlier by this job, before a later change added a file that needs the owner.
+                if (pr.auto_merge?.enabled_by?.login === 'github-actions[bot]') {
+                  await github.graphql('mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }', { id: pr.node_id });
+                }
+                core.info(`${tag}: Codex changed files that need the owner: the owner merges it`);
+                continue;
+              }
+              if (pr.auto_merge) { core.info(`${tag}: nothing to do (auto-merge already on)`); continue; }
               const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr.number, per_page: 100 });
               if (comments.some((c) => /don.t approve:\s*replaced by #\d+/i.test(c.body ?? ''))) { core.info(`${tag}: old copy: left alone`); continue; }
               try {
